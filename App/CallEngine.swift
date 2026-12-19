@@ -23,6 +23,8 @@ final class CallEngine: ObservableObject {
     @Published private(set) var listening = false
     @Published private(set) var speaking = false
     @Published private(set) var thinking = false
+    private var thinkingSince: Date?
+    private var thinkingTicker: Task<Void, Never>?
     @Published private(set) var level: Float = 0
     @Published private(set) var lines: [Line] = []
     @Published var alertText: String?
@@ -90,7 +92,11 @@ final class CallEngine: ObservableObject {
 
     private func updateStatus() {
         if thinking {
-            status = "エルダが考え中…"
+            if let since = thinkingSince {
+                status = "エルダが考え中…（\(Int(Date().timeIntervalSince(since)))秒）"
+            } else {
+                status = "エルダが考え中…"
+            }
         } else if listening {
             status = speaking ? "声を生成中…" : "聞き取り中…話しかけてください"
         } else if !modelReady {
@@ -208,10 +214,11 @@ final class CallEngine: ObservableObject {
                 try session.setActive(true)
                 let live = try LiveSession(
                     transcriber: asr, method: .stream,
-                    phrases: PhraseConfig(pauseSeconds: 1.4))
+                    phrases: PhraseConfig(pauseSeconds: 1.2))
                 self.live = live
                 handledPhrases = 0
                 try microphone.start(sampleRate: live.sampleRate)
+                UIApplication.shared.isIdleTimerDisabled = true
                 listening = true
                 updateStatus()
                 startPump()
@@ -225,6 +232,7 @@ final class CallEngine: ObservableObject {
         pumpTask?.cancel()
         pumpTask = nil
         microphone.stop()
+        UIApplication.shared.isIdleTimerDisabled = false
         listening = false
         let live = self.live
         self.live = nil
@@ -276,6 +284,27 @@ final class CallEngine: ObservableObject {
         }
     }
 
+    /// Toggles the "thinking" state and keeps the elapsed-seconds label
+    /// in the status line ticking once per second.
+    private func setThinking(_ value: Bool) {
+        thinking = value
+        thinkingTicker?.cancel()
+        thinkingTicker = nil
+        if value {
+            thinkingSince = Date()
+            thinkingTicker = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(1))
+                    guard let self, self.thinking else { return }
+                    self.updateStatus()
+                }
+            }
+        } else {
+            thinkingSince = nil
+        }
+        updateStatus()
+    }
+
     private func fetchAndSpeak(_ text: String) async {
         guard relayConfigured else {
             // Phase 1 fallback: speak the phrase straight back.
@@ -283,13 +312,11 @@ final class CallEngine: ObservableObject {
             await speak(text)
             return
         }
-        thinking = true
-        updateStatus()
+        setThinking(true)
         do {
             let id = try await relaySay(text)
             if let reply = try await relayPoll(id) {
-                thinking = false
-                updateStatus()
+                setThinking(false)
                 lines.append(Line(speaker: "エルダ", text: reply))
                 for sentence in splitSentences(reply) {
                     await speak(sentence)
@@ -300,8 +327,7 @@ final class CallEngine: ObservableObject {
         } catch {
             alertText = error.localizedDescription
         }
-        thinking = false
-        updateStatus()
+        setThinking(false)
     }
 
     private func splitSentences(_ text: String) -> [String] {
@@ -347,12 +373,12 @@ final class CallEngine: ObservableObject {
     }
 
     private func relayPoll(_ id: String) async throws -> String? {
-        for _ in 0..<120 {
+        for _ in 0..<240 {
             let object = try await relayRequest(path: "/reply/\(id)", method: "GET")
             if (object["status"] as? String) == "done" {
                 return object["text"] as? String
             }
-            try await Task.sleep(for: .seconds(2))
+            try await Task.sleep(for: .seconds(1))
         }
         return nil
     }
