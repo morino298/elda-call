@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 struct CallView: View {
     @StateObject private var engine = CallEngine()
     @State private var importing = false
+    @State private var showRelaySettings = false
 
     var body: some View {
         VStack(spacing: 16) {
@@ -17,6 +18,15 @@ struct CallView: View {
             if !engine.ready {
                 setupCard
             }
+
+            if showRelaySettings || !engine.relayConfigured {
+                relayCard
+            }
+
+            Button(showRelaySettings ? "中継設定を閉じる" : "中継設定") {
+                showRelaySettings.toggle()
+            }
+            .font(.caption)
 
             List(engine.lines) { line in
                 HStack(alignment: .top, spacing: 8) {
@@ -64,6 +74,31 @@ struct CallView: View {
         } message: {
             Text(engine.alertText ?? "")
         }
+    }
+
+    private var relayCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("中継設定（自宅PC）")
+                .font(.headline)
+            TextField("中継URL", text: $engine.relayURL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .font(.footnote)
+            TextField("トークン", text: $engine.relayToken)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .font(.footnote)
+            Button("保存") {
+                engine.saveRelaySettings()
+                showRelaySettings = false
+            }
+            Text("トークンは中継の画面（Token: の後ろ）と同じものを入れてください。未入力のあいだは、聞き取りをそのまま読み上げるエコー動作になります。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding()
+        .background(Color(.secondarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
     private var setupCard: some View {
