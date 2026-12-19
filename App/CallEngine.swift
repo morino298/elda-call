@@ -3,9 +3,10 @@ import HaasCoreML
 import IrodoriTTSV5
 import SwiftUI
 
-/// Phase 1 call engine: Haas (ears) and Irodori V5 (voice) in one process.
-/// While listening, each committed phrase is spoken back in Elda's voice
-/// (on-device echo). The relay to Elda herself arrives in Phase 2.
+/// Call engine: Haas (ears) and Irodori V5 (voice) in one process.
+/// Phase 2: each committed phrase is sent to the relay on the home PC;
+/// Elda's reply text comes back and is spoken sentence by sentence.
+/// Without a relay token the app falls back to the Phase 1 echo.
 @MainActor
 final class CallEngine: ObservableObject {
     struct Line: Identifiable {
@@ -21,9 +22,26 @@ final class CallEngine: ObservableObject {
     @Published private(set) var haasReady = false
     @Published private(set) var listening = false
     @Published private(set) var speaking = false
+    @Published private(set) var thinking = false
     @Published private(set) var level: Float = 0
     @Published private(set) var lines: [Line] = []
     @Published var alertText: String?
+
+    // Relay (Phase 2): the token is typed once in the app and kept in
+    // UserDefaults; it is never bundled with the app or the repository.
+    @Published var relayURL: String =
+        UserDefaults.standard.string(forKey: "eldaCallRelayURL") ?? "http://100.101.186.52:8767"
+    @Published var relayToken: String =
+        UserDefaults.standard.string(forKey: "eldaCallRelayToken") ?? ""
+
+    var relayConfigured: Bool {
+        !relayToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func saveRelaySettings() {
+        UserDefaults.standard.set(relayURL, forKey: "eldaCallRelayURL")
+        UserDefaults.standard.set(relayToken, forKey: "eldaCallRelayToken")
+    }
 
     var ready: Bool { modelReady && referenceReady && haasReady }
 
@@ -34,7 +52,7 @@ final class CallEngine: ObservableObject {
     private var engine: IrodoriV5Engine?
     private var selectedReference: IrodoriV5Reference?
     private var player: AVAudioPlayer?
-    private var echoChain: Task<Void, Never>?
+    private var replyChain: Task<Void, Never>?
     private var warmed = false
 
     // Haas (ears)
@@ -71,7 +89,9 @@ final class CallEngine: ObservableObject {
     }
 
     private func updateStatus() {
-        if listening {
+        if thinking {
+            status = "エルダが考え中…"
+        } else if listening {
             status = speaking ? "声を生成中…" : "聞き取り中…話しかけてください"
         } else if !modelReady {
             status = "音声モデルをダウンロードしてください"
@@ -237,7 +257,7 @@ final class CallEngine: ObservableObject {
                             let text = phrase.text.trimmingCharacters(in: .whitespacesAndNewlines)
                             guard !text.isEmpty else { continue }
                             self.lines.append(Line(speaker: "あなた", text: text))
-                            self.enqueueEcho(text)
+                            self.enqueueReply(text)
                         }
                     }
                 }
@@ -246,14 +266,95 @@ final class CallEngine: ObservableObject {
         }
     }
 
-    // MARK: - Speaking (echo)
+    // MARK: - Speaking (relay reply, or echo without a relay)
 
-    private func enqueueEcho(_ text: String) {
-        let previous = echoChain
-        echoChain = Task { [weak self] in
+    private func enqueueReply(_ text: String) {
+        let previous = replyChain
+        replyChain = Task { [weak self] in
             await previous?.value
-            await self?.speak(text)
+            await self?.fetchAndSpeak(text)
         }
+    }
+
+    private func fetchAndSpeak(_ text: String) async {
+        guard relayConfigured else {
+            // Phase 1 fallback: speak the phrase straight back.
+            lines.append(Line(speaker: "エルダ", text: text))
+            await speak(text)
+            return
+        }
+        thinking = true
+        updateStatus()
+        do {
+            let id = try await relaySay(text)
+            if let reply = try await relayPoll(id) {
+                thinking = false
+                updateStatus()
+                lines.append(Line(speaker: "エルダ", text: reply))
+                for sentence in splitSentences(reply) {
+                    await speak(sentence)
+                }
+            } else {
+                alertText = "エルダから返事が届きませんでした"
+            }
+        } catch {
+            alertText = error.localizedDescription
+        }
+        thinking = false
+        updateStatus()
+    }
+
+    private func splitSentences(_ text: String) -> [String] {
+        var out: [String] = []
+        var current = ""
+        for ch in text {
+            current.append(ch)
+            if "。！？!?".contains(ch) {
+                out.append(current)
+                current = ""
+            }
+        }
+        if !current.isEmpty { out.append(current) }
+        return out
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    // MARK: - Relay client
+
+    private func relayRequest(
+        path: String, method: String, body: [String: Any]? = nil
+    ) async throws -> [String: Any] {
+        let base = relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: base + path) else { throw URLError(.badURL) }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.setValue(
+            relayToken.trimmingCharacters(in: .whitespacesAndNewlines),
+            forHTTPHeaderField: "X-Relay-Token")
+        if let body {
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        let (data, _) = try await URLSession.shared.data(for: request)
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+    }
+
+    private func relaySay(_ text: String) async throws -> String {
+        let object = try await relayRequest(path: "/say", method: "POST", body: ["text": text])
+        guard let id = object["id"] as? String else { throw URLError(.badServerResponse) }
+        return id
+    }
+
+    private func relayPoll(_ id: String) async throws -> String? {
+        for _ in 0..<120 {
+            let object = try await relayRequest(path: "/reply/\(id)", method: "GET")
+            if (object["status"] as? String) == "done" {
+                return object["text"] as? String
+            }
+            try await Task.sleep(for: .seconds(2))
+        }
+        return nil
     }
 
     private func speak(_ text: String) async {
@@ -270,9 +371,8 @@ final class CallEngine: ObservableObject {
                 referenceURL: library.url(for: reference))
             let result = try await engine.synthesize(request)
             try FileManager.default.createDirectory(at: clipDirectory, withIntermediateDirectories: true)
-            let url = clipDirectory.appendingPathComponent("echo-\(UUID().uuidString).wav")
+            let url = clipDirectory.appendingPathComponent("clip-\(UUID().uuidString).wav")
             try result.writeWAV(to: url)
-            lines.append(Line(speaker: "エルダ", text: text))
             let audio = try AVAudioPlayer(contentsOf: url)
             player = audio
             audio.play()
