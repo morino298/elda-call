@@ -28,6 +28,8 @@ targets:
       properties:
         CFBundleDisplayName: エルダ通話
         NSMicrophoneUsageDescription: "エルダと音声で話すためにマイクを使います。"
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
         UILaunchScreen: {}
     settings:
       base:
