@@ -48,8 +48,8 @@ struct CallView: View {
         }
         .padding()
         .task { await engine.start() }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.audio, .wav]) { result in
-            if case .success(let urls) = result, let url = urls.first {
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.audio, .wav], allowsMultipleSelection: false) { result in
+            if let urls = try? result.get(), let url = urls.first {
                 engine.importReference(url)
             }
         }
