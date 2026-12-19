@@ -1,0 +1,133 @@
+name: Build EldaCall unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-elda-call-ipa.yml'
+      - 'project.yml'
+      - 'App/**'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 240
+    steps:
+      - name: Checkout EldaCall
+        uses: actions/checkout@v4
+        with:
+          path: elda-call
+
+      - name: Checkout Haas-ASR (ears)
+        uses: actions/checkout@v4
+        with:
+          repository: morino298/Haas-ASR
+          path: Haas-ASR
+
+      - name: Checkout irodori-tts-coreml (voice)
+        uses: actions/checkout@v4
+        with:
+          repository: morino298/irodori-tts-coreml
+          path: irodori-tts-coreml
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Download .nemo checkpoint
+        working-directory: Haas-ASR
+        run: |
+          curl -L --fail -o Haas-ja-v1.5.nemo \
+            "https://huggingface.co/third-intelligence/Haas-ja-v1.5/resolve/main/Haas-ja-v1.5.nemo"
+          ls -lh Haas-ja-v1.5.nemo
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Sync ondevice dependencies
+        working-directory: Haas-ASR
+        run: uv sync --group ondevice --python 3.12
+
+      - name: Convert Haas to Core ML (int8, pre-compiled)
+        working-directory: Haas-ASR
+        run: |
+          set -o pipefail
+          mkdir -p ci-output
+          uv run --group ondevice --python 3.12 python -m ondevice.coreml.convert \
+            --nemo Haas-ja-v1.5.nemo --name Haas-ja-v1.5 \
+            --out outputs/coreml --precision int8 --compile \
+            2>&1 | tee ci-output/convert.log
+          ls outputs/coreml
+
+      - name: Stage Haas model folder for app bundle
+        run: |
+          rm -rf elda-call/Haas-coreml
+          cp -R Haas-ASR/outputs/coreml/Haas-ja-v1.5-int8 elda-call/Haas-coreml
+          du -sh elda-call/Haas-coreml
+          ls elda-call/Haas-coreml
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: elda-call
+        run: xcodegen generate
+
+      - name: Build (unsigned)
+        working-directory: elda-call
+        run: |
+          set -o pipefail
+          mkdir -p ci-output
+          xcodebuild build \
+            -project EldaCall.xcodeproj \
+            -scheme EldaCall \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DD \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            2>&1 | tee ci-output/xcodebuild.log
+
+      - name: Package IPA
+        working-directory: elda-call
+        run: |
+          APP_PATH=$(find build/DD/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' -type d | head -n 1)
+          echo "APP_PATH=$APP_PATH"
+          test -n "$APP_PATH"
+          rm -rf Payload
+          mkdir Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry EldaCall-unsigned.ipa Payload
+          ls -lh EldaCall-unsigned.ipa
+
+      - name: Publish IPA to release
+        working-directory: elda-call
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="elda-call-ipa-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" EldaCall-unsigned.ipa \
+            --title "EldaCall unsigned IPA (build ${GITHUB_RUN_NUMBER})" \
+            --notes "Unsigned EldaCall .ipa (Haas-ja-v1.5 int8 Core ML model bundled; Irodori model downloads in-app; reference voice is registered from Files on first launch). Sign it (e.g. with Sideloadly) before installing."
+
+      - name: Upload artifact (best effort)
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: EldaCall-unsigned-ipa
+          path: elda-call/EldaCall-unsigned.ipa
+
+      - name: Upload logs to ci-logs release
+        if: always()
+        working-directory: elda-call
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view ci-logs >/dev/null 2>&1 || gh release create ci-logs --title "CI logs" --notes "Build logs for EldaCall IPA builds"
+          cp ci-output/xcodebuild.log "xcodebuild-eldacall-run${GITHUB_RUN_NUMBER}.log" 2>/dev/null || touch "xcodebuild-eldacall-run${GITHUB_RUN_NUMBER}.log"
+          cp ../Haas-ASR/ci-output/convert.log "convert-eldacall-run${GITHUB_RUN_NUMBER}.log" 2>/dev/null || touch "convert-eldacall-run${GITHUB_RUN_NUMBER}.log"
+          gh release upload ci-logs "xcodebuild-eldacall-run${GITHUB_RUN_NUMBER}.log" "convert-eldacall-run${GITHUB_RUN_NUMBER}.log" --clobber || true
