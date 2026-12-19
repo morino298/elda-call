@@ -28,16 +28,24 @@ struct CallView: View {
             }
             .font(.caption)
 
-            List(engine.lines) { line in
-                HStack(alignment: .top, spacing: 8) {
-                    Text(line.speaker)
-                        .font(.caption)
-                        .bold()
-                        .foregroundStyle(line.speaker == "エルダ" ? .purple : .secondary)
-                    Text(line.text)
+            ScrollViewReader { proxy in
+                List(engine.lines) { line in
+                    HStack(alignment: .top, spacing: 8) {
+                        Text(line.speaker)
+                            .font(.caption)
+                            .bold()
+                            .foregroundStyle(line.speaker == "エルダ" ? .purple : .secondary)
+                        Text(line.text)
+                    }
+                    .id(line.id)
+                }
+                .listStyle(.plain)
+                .onChange(of: engine.lines.count) { _, _ in
+                    if let last = engine.lines.last {
+                        withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
+                    }
                 }
             }
-            .listStyle(.plain)
 
             ProgressView(value: Double(engine.level))
                 .opacity(engine.listening ? 1 : 0.3)
